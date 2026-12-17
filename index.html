@@ -287,6 +287,10 @@ html[data-theme="light"] .theme-moon{display:none}
 }
 .sys--warn span{color:var(--bad); border-color:rgba(248,113,113,.3); background:rgba(248,113,113,.08)}
 html[data-theme="light"] .sys--warn span{color:#b91c1c}
+.sys--whisper span{
+  color:var(--link); border-color:var(--border-strong); background:var(--surface-2);
+  text-align:left; max-width:86%;
+}
 
 .msg{
   display:flex; align-items:flex-start; gap:9px;
@@ -426,6 +430,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 }
 .hist-clear:hover{color:var(--text-2); background:var(--surface-2)}
 .hist-clear[data-armed="1"]{color:var(--bad); text-decoration-color:currentColor}
+#sync-btn[data-busy="1"]{color:var(--text-2); text-decoration-color:currentColor}
 @media (hover:none) and (pointer:coarse){
   .composer-hint .kbd-hint{display:none}
   .composer-hint{justify-content:flex-start}
@@ -530,6 +535,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
           <span class="kbd-hint">Enter 전송 · Shift+Enter 줄바꿈</span>
           <span class="hint-right">
             <span id="nick-hint"></span>
+            <button class="hist-clear" id="sync-btn" type="button" aria-label="이전 대화 불러오기" title="자리를 비운 사이의 대화를 이 방의 다른 접속자에게 요청합니다">대화 불러오기</button>
             <button class="hist-clear" id="hist-clear" type="button" aria-label="이 방의 대화 기록 지우기" title="이 방의 대화 기록 지우기">기록 지우기</button>
           </span>
         </div>
@@ -598,6 +604,19 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
   var HIST_SAVE_DELAY = 400;
   var GROUP_WINDOW_MS = 2 * 60 * 1000;
 
+  /* P2P 대화 동기화 (hack.chat /whisper 기반, 서버 저장소 없음) */
+  var SYNC_REQ_TAG = '__PC_SYNC_REQ__';
+  var SYNC_DATA_TAG = '__PC_SYNC_DATA__';
+  var SYNC_PROTO = 'v1';
+  var SYNC_MAX_MSGS = 30;          // 한 번에 주고받는 최대 메시지 수
+  var SYNC_CHUNK_CHARS = 620;      // 귓속말 1건당 본문 길이 (hack.chat 레이트리밋 고려)
+  var SYNC_MAX_CHUNKS = 7;         // 한 번 동기화의 최대 패킷 수
+  var SYNC_CHUNK_GAP = 1700;       // 패킷 간격(ms) — 너무 좁히면 레이트리밋에 걸린다
+  var SYNC_LOOKBACK_MS = 90 * 1000;// 상대 시계 오차 흡수용 여유
+  var SYNC_JOIN_DELAY = 900;       // 입장 직후 자동 요청 지연
+  var SYNC_REQ_COOLDOWN = 15000;   // 자동/수동 요청 최소 간격
+  var PEER_PREFIX = 'picklechat:peers:';
+
   /* ================= DOM refs ================= */
   function $(id){ return document.getElementById(id); }
   var el = {
@@ -619,6 +638,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     sendBtn: $('send-btn'),
     nickHint: $('nick-hint'),
     histClear: $('hist-clear'),
+    syncBtn: $('sync-btn'),
     joinForm: $('join-form'),
     nickInput: $('nick-input'),
     roomInput: $('room-input'),
@@ -654,6 +674,18 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
   var histTimer = null;
   var histDirty = false;
   var histSeq = 0;
+
+  /* 동기화 런타임 상태 */
+  var sync = {
+    lastReqAt: 0,
+    lastSendAt: 0,
+    manualPending: false,
+    sending: false,
+    abort: false,
+    timer: null,
+    bufs: {},            // id -> { parts:[], total, z, at, from }
+    cleanupTimer: null
+  };
 
   /* ================= Utilities ================= */
   function pad2(n){ return n < 10 ? '0' + n : '' + n; }
@@ -885,6 +917,362 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     if (document.visibilityState === 'hidden') flushHistory();
   });
 
+  /* ================= P2P 대화 동기화 =================
+     서버에 저장소가 없으므로, 방에 남아 있던 접속자에게 귓속말로
+     "내가 비운 사이의 대화"를 받아 온다.
+       요청: __PC_SYNC_REQ__:v1:<since_ts>
+       응답: __PC_SYNC_DATA__:v1:<id>:<seq>/<total>:<z|p>:<조각>
+     마커가 붙은 귓속말은 화면에 그리지 않고 조용히 소비한다. */
+
+  var canDeflate = (function(){
+    try {
+      return typeof CompressionStream === 'function' &&
+        typeof DecompressionStream === 'function' &&
+        typeof TextEncoder === 'function' && typeof Response === 'function';
+    } catch(e){ return false; }
+  })();
+
+  function bytesToB64url(bytes){
+    var s = '';
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64urlToBytes(str){
+    var s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function deflateToB64(str){
+    var stream = new Blob([str]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Response(stream).arrayBuffer().then(function(buf){
+      return bytesToB64url(new Uint8Array(buf));
+    });
+  }
+
+  function inflateFromB64(b64){
+    var stream = new Blob([b64urlToBytes(b64)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Response(stream).text();
+  }
+
+  function nickByUserid(uid){
+    if (uid === null || uid === undefined) return null;
+    for (var i = 0; i < state.online.length; i++) {
+      var u = state.users[state.online[i]];
+      if (u && u.userid === uid) return state.online[i];
+    }
+    return null;
+  }
+
+  /* 이 방에서 우리 프로토콜을 주고받은 상대로 기억해 둔다 (낯선 사람에게 귓속말하지 않기 위해) */
+  function knownPeers(room){
+    try {
+      var raw = localStorage.getItem(PEER_PREFIX + room);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter(function(n){ return typeof n === 'string'; }) : [];
+    } catch(e){ return []; }
+  }
+
+  function rememberPeer(room, nick){
+    if (!room || !nick) return;
+    var arr = knownPeers(room);
+    if (arr.indexOf(nick) !== -1) {
+      arr.splice(arr.indexOf(nick), 1);
+    }
+    arr.unshift(nick);
+    try { localStorage.setItem(PEER_PREFIX + room, JSON.stringify(arr.slice(0, 8))); } catch(e){}
+  }
+
+  /* 요청 대상: Pickle 역할 > 이전에 동기화한 상대. 그 외(낯선 참여자·Notung)에게는 보내지 않는다. */
+  function syncCandidates(){
+    var peers = knownPeers(state.room);
+    var list = [];
+    state.online.forEach(function(nick){
+      if (nick === state.nick) return;
+      var weight;
+      if (roleOf(nick) === 'pickle') weight = 0;
+      else if (peers.indexOf(nick) !== -1) weight = 1;
+      else return;
+      list.push({ nick: nick, weight: weight });
+    });
+    list.sort(function(a, b){ return a.weight - b.weight; });
+    return list.map(function(x){ return x.nick; });
+  }
+
+  function sendWhisper(nick, text){
+    if (!nick || typeof text !== 'string') return false;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.joined) return false;
+    try { state.ws.send(JSON.stringify({ cmd: 'whisper', nick: nick, text: text })); }
+    catch(e){ return false; }
+    sync.lastSendAt = Date.now();
+    return true;
+  }
+
+  function lastChatTime(){
+    for (var i = histEntries.length - 1; i >= 0; i--) {
+      if (histEntries[i].kind === 'chat') return histEntries[i].time || 0;
+    }
+    return 0;
+  }
+
+  function requestSync(manual){
+    if (manual) sync.manualPending = true;
+    if (!state.joined) {
+      if (manual) { sync.manualPending = false; toast('아직 연결되지 않았습니다.'); }
+      return;
+    }
+    var now = Date.now();
+    if (now - sync.lastReqAt < SYNC_REQ_COOLDOWN) {
+      if (manual) { sync.manualPending = false; toast('잠시 후 다시 시도해 주세요.'); }
+      return;
+    }
+    var cand = syncCandidates();
+    if (!cand.length) {
+      if (manual) { sync.manualPending = false; toast('대화를 요청할 상대(Pickle)가 이 방에 없습니다.'); }
+      return;
+    }
+    var since = lastChatTime();
+    var payload = SYNC_REQ_TAG + ':' + SYNC_PROTO + ':' + (since > 0 ? Math.round(since) : 0);
+    sync.lastReqAt = now;
+    if (!sendWhisper(cand[0], payload)) {
+      if (manual) { sync.manualPending = false; toast('요청을 보내지 못했습니다.'); }
+      return;
+    }
+    if (manual) {
+      toast('@' + cand[0] + ' 님에게 이전 대화를 요청했습니다.');
+      clearTimeout(sync.pendingTimer);
+      sync.pendingTimer = setTimeout(function(){ sync.manualPending = false; }, 12000);
+    }
+  }
+
+  /* ---------- 응답자: 요청을 받으면 내 기록에서 잘라 보낸다 ---------- */
+  function encodeSyncBody(list, more){
+    var rows = list.map(function(e){
+      var row = [e.nick, Math.round(e.time), e.text];
+      if (typeof e.sid === 'number') row.push(e.sid);
+      return row;
+    });
+    var json = JSON.stringify({ m: rows, more: more ? 1 : 0 });
+    if (!canDeflate) return Promise.resolve({ body: json, z: false });
+    return deflateToB64(json).then(function(b64){
+      // 압축이 더 커지는 경우(짧은 본문)에는 원문을 쓴다
+      if (b64.length > json.length) return { body: json, z: false };
+      return { body: b64, z: true };
+    }).catch(function(){ return { body: json, z: false }; });
+  }
+
+  function buildSyncBody(msgs){
+    var budget = SYNC_CHUNK_CHARS * SYNC_MAX_CHUNKS - 160;
+    function step(list, more, tries){
+      return encodeSyncBody(list, more).then(function(res){
+        if (res.body.length <= budget || !list.length || tries >= 4) {
+          if (res.body.length > budget) return { body: '', z: false, more: 1 };
+          return res;
+        }
+        var drop = Math.max(1, Math.ceil(list.length / 3));
+        return step(list.slice(drop), 1, tries + 1);
+      });
+    }
+    return step(msgs.slice(), 0, 0);
+  }
+
+  function sendSyncData(nick, msgs){
+    buildSyncBody(msgs).then(function(res){
+      var body = res.body || '';
+      var flag = res.z ? 'z' : 'p';
+      var total = Math.max(1, Math.ceil(body.length / SYNC_CHUNK_CHARS));
+      if (total > SYNC_MAX_CHUNKS) return;
+      var id = (Date.now() % 1679616).toString(36) + Math.floor(Math.random() * 1296).toString(36);
+      var i = 0;
+      sync.sending = true;
+      sync.abort = false;
+      function next(){
+        if (sync.abort || i >= total) { sync.sending = false; return; }
+        var part = body.slice(i * SYNC_CHUNK_CHARS, (i + 1) * SYNC_CHUNK_CHARS);
+        var text = SYNC_DATA_TAG + ':' + SYNC_PROTO + ':' + id + ':' + (i + 1) + '/' + total + ':' + flag + ':' + part;
+        if (!sendWhisper(nick, text)) { sync.sending = false; return; }
+        i += 1;
+        if (i < total) sync.timer = setTimeout(next, SYNC_CHUNK_GAP);
+        else sync.sending = false;
+      }
+      next();
+    }).catch(function(){ sync.sending = false; });
+  }
+
+  function handleSyncRequest(fromNick, rest){
+    if (!fromNick || fromNick === state.nick) return;
+    var bits = String(rest).split(':');
+    var since = Number(bits[bits.length - 1]);
+    if (!isFinite(since) || since < 0) since = 0;
+    var from = since > 0 ? Math.max(0, since - SYNC_LOOKBACK_MS) : 0;
+    var picked = [];
+    for (var i = 0; i < histEntries.length; i++) {
+      var e = histEntries[i];
+      if (e.kind !== 'chat' || typeof e.text !== 'string') continue;
+      if (from && e.time < from) continue;
+      picked.push(e);
+    }
+    if (picked.length > SYNC_MAX_MSGS) picked = picked.slice(picked.length - SYNC_MAX_MSGS);
+    rememberPeer(state.room, fromNick);
+    sendSyncData(fromNick, picked);
+  }
+
+  /* ---------- 요청자: 받은 조각을 모아 기록에 합친다 ---------- */
+  function findExistingRow(nick, text, time, sid){
+    for (var i = 0; i < histEntries.length; i++) {
+      var e = histEntries[i];
+      if (e.kind !== 'chat') continue;
+      if (typeof sid === 'number' && e.sid === sid && e.nick === nick && e.text === text) return e;
+      if (e.nick === nick && e.text === text && Math.abs(e.time - time) < 4000) return e;
+    }
+    return null;
+  }
+
+  function redrawMessages(){
+    el.messages.textContent = '';
+    state.lastMsg = null;
+    state.lastDayKey = null;
+    state.unread = 0;
+    el.jumpBtn.hidden = true;
+    restoreHistory(state.room);
+  }
+
+  function applySyncedMessages(obj, fromNick){
+    if (!obj || !Array.isArray(obj.m)) return;
+    var added = 0;
+    obj.m.forEach(function(row){
+      if (!Array.isArray(row) || row.length < 3) return;
+      var nick = row[0], text = row[2], time = Number(row[1]);
+      var sid = typeof row[3] === 'number' ? row[3] : null;
+      if (typeof nick !== 'string' || !nick || nick.length > 32) return;
+      if (typeof text !== 'string' || !text) return;
+      if (!isFinite(time) || time < 1e12) return;
+      time = Math.round(time);
+      var existing = findExistingRow(nick, text, time, sid);
+      if (existing) {
+        if (sid !== null && typeof existing.sid !== 'number') existing.sid = sid;
+        return;
+      }
+      var e = {
+        kind: 'chat', nick: nick, text: text.slice(0, 4000), time: time,
+        own: nick === state.nick ? 1 : 0
+      };
+      if (sid !== null) e.sid = sid;
+      histEntries.push(e);
+      added += 1;
+    });
+    var manual = sync.manualPending;
+    sync.manualPending = false;
+    clearTimeout(sync.pendingTimer);
+    if (!added) {
+      if (manual) toast(obj.more ? '새로 불러올 대화가 없습니다.' : '이미 최신 대화입니다.');
+      return;
+    }
+    histEntries.sort(function(a, b){ return (a.time || 0) - (b.time || 0); });
+    if (histEntries.length > HIST_LIMIT) histEntries = histEntries.slice(histEntries.length - HIST_LIMIT);
+    histDirty = true;
+    flushHistory();
+    redrawMessages();
+    addSystem('이전 대화 ' + added + '개를 @' + fromNick + ' 님에게서 불러왔습니다.' +
+      (obj.more ? ' (더 이전 대화가 있습니다)' : ''), '', { noStore: true });
+    toast('이전 대화 ' + added + '개를 불러왔습니다.');
+  }
+
+  function decodeSyncBody(body, z){
+    if (!z) {
+      try { return Promise.resolve(JSON.parse(body)); }
+      catch(e){ return Promise.reject(e); }
+    }
+    if (!canDeflate) return Promise.reject(new Error('inflate unsupported'));
+    try {
+      return inflateFromB64(body).then(function(str){ return JSON.parse(str); });
+    } catch(e){ return Promise.reject(e); }
+  }
+
+  function handleSyncData(fromNick, payload){
+    if (!fromNick || fromNick === state.nick) return;
+    var rest = payload.slice(SYNC_DATA_TAG.length + 1);
+    var m = /^([^:]+):([^:]+):(\d+)\/(\d+):([zp]):([\s\S]*)$/.exec(rest);
+    if (!m) return;
+    var id = m[2], seq = parseInt(m[3], 10), total = parseInt(m[4], 10);
+    var z = m[5] === 'z', part = m[6];
+    if (!(total > 0 && total <= 64) || !(seq >= 1 && seq <= total)) return;
+
+    var buf = sync.bufs[id];
+    if (!buf) {
+      buf = sync.bufs[id] = { parts: [], total: total, z: z, at: Date.now(), from: fromNick };
+    }
+    if (buf.total !== total || buf.z !== z) return;
+    buf.parts[seq - 1] = part;
+    buf.at = Date.now();
+    rememberPeer(state.room, fromNick);
+
+    for (var i = 0; i < total; i++) {
+      if (typeof buf.parts[i] !== 'string') return;
+    }
+    delete sync.bufs[id];
+    var body = buf.parts.join('');
+    decodeSyncBody(body, z).then(function(obj){
+      applySyncedMessages(obj, fromNick);
+    }).catch(function(){});
+  }
+
+  /* 마커가 붙은 귓속말이면 삼키고 true, 일반 귓속말이면 false */
+  function handleSyncWhisper(fromNick, text){
+    var isSelfEcho = /^You whispered to /.test(text);
+    var reqAt = text.indexOf(SYNC_REQ_TAG);
+    var dataAt = text.indexOf(SYNC_DATA_TAG);
+    if (dataAt !== -1) {
+      if (!isSelfEcho) handleSyncData(fromNick, text.slice(dataAt));
+      return true;
+    }
+    if (reqAt !== -1) {
+      if (!isSelfEcho) handleSyncRequest(fromNick, text.slice(reqAt + SYNC_REQ_TAG.length + 1));
+      return true;
+    }
+    return false;
+  }
+
+  function cleanupSyncBufs(){
+    var now = Date.now();
+    Object.keys(sync.bufs).forEach(function(id){
+      if (now - sync.bufs[id].at > 60000) delete sync.bufs[id];
+    });
+  }
+  sync.cleanupTimer = setInterval(cleanupSyncBufs, 30000);
+
+  window.addEventListener('pagehide', function(){ clearInterval(sync.cleanupTimer); });
+
+  /* 귓속말 한 건 처리: 동기화 마커는 삼키고, 일반 귓속말은 구분해 보여 준다 */
+  function handleWhisperMessage(msg){
+    var text = typeof msg.text === 'string' ? msg.text : '';
+    var fromNick = typeof msg.from === 'string' ? msg.from : nickByUserid(msg.from);
+    if (handleSyncWhisper(fromNick, text)) return true;
+
+    // 내가 보낸 귓속말의 서버 메아리: "You whispered to @nick: ..."
+    var selfEcho = /^You whispered to (@?[^:]+): ?([\s\S]*)$/.exec(text);
+    if (selfEcho) {
+      addSystem('✉ 귓속말 → ' + selfEcho[1] + ' · ' + selfEcho[2], 'whisper');
+      return true;
+    }
+    if (fromNick && text.indexOf(fromNick + ' whispered: ') === 0) {
+      addSystem('✉ ' + fromNick + ' 님의 귓속말 · ' + text.slice((fromNick + ' whispered: ').length), 'whisper');
+      return true;
+    }
+    var idx = text.indexOf(' whispered: ');
+    if (idx !== -1) {
+      addSystem('✉ ' + text.slice(0, idx) + ' 님의 귓속말 · ' + text.slice(idx + 12), 'whisper');
+      return true;
+    }
+    return false;
+  }
+
   /* ================= URL params ================= */
   (function initFromUrl(){
     var params = new URLSearchParams(window.location.search);
@@ -966,6 +1354,11 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 
   function startSession(){
     manualDisconnect();
+    sync.bufs = {};
+    sync.sending = false;
+    sync.abort = false;
+    sync.manualPending = false;
+    sync.lastReqAt = 0;
     state.hasJoinedOnce = false;
     state.attempt = 0;
     state.myUserId = null;
@@ -988,6 +1381,9 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 
   function manualDisconnect(){
     state.manualClose = true;
+    clearTimeout(sync.timer);
+    sync.sending = false;
+    sync.abort = true;
     clearTimeout(state.reconnectTimer);
     clearInterval(state.pingTimer);
     clearTimeout(state.joinTimer);
@@ -1136,6 +1532,8 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
         } else {
           addSystem('‘' + state.nick + '’ 닉네임으로 #' + state.room + ' 방에 입장했습니다.');
         }
+        // 자리를 비운 사이의 대화를 남아 있던 상대(Pickle)에게 조용히 요청
+        setTimeout(function(){ requestSync(false); }, SYNC_JOIN_DELAY);
         scrollToBottom(false);
         setTimeout(function(){ if (!el.chatScreen.hidden) { try { el.input.focus({ preventScroll: true }); } catch(e){} } }, 120);
         break;
@@ -1150,6 +1548,10 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
           if (msg.nick !== state.nick) {
             addSystem(msg.nick + ' 님이 입장했습니다.');
             notifyIncoming(msg.nick, '님이 입장했습니다.');
+          }
+          // 나보다 늦게 Pickle이 들어오면 그쪽 기록으로 내 빈자리를 채워 본다
+          if (msg.nick !== state.nick && roleOf(msg.nick) === 'pickle') {
+            setTimeout(function(){ requestSync(false); }, 1200);
           }
         }
         renderUsers();
@@ -1171,7 +1573,14 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
         break;
       }
       case 'info': {
-        if (typeof msg.text === 'string' && msg.text.trim()) addSystem(msg.text.trim());
+        if (typeof msg.text !== 'string' || !msg.text.trim()) break;
+        if (msg.type === 'whisper' && handleWhisperMessage(msg)) break;
+        addSystem(msg.text.trim());
+        break;
+      }
+      case 'whisper': {
+        // hcProtocol 2 이상 서버 응답 형식 (text가 원문 그대로 온다)
+        if (typeof msg.text === 'string') handleWhisperMessage(msg);
         break;
       }
       case 'warn': {
@@ -1186,6 +1595,16 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
           setStatus('offline', '연결 실패');
           showJoinScreen(text ? '입장할 수 없습니다: ' + text : '입장할 수 없습니다. 잠시 후 다시 시도해 주세요.');
         } else if (text) {
+          if ((sync.sending || Date.now() - sync.lastSendAt < 1500) && /too quickly|rate-limited|blocked/i.test(text)) {
+            // 동기화 패킷 때문에 발생한 제한은 화면에 띄우지 않고 중단
+            sync.abort = true;
+            sync.sending = false;
+            if (sync.manualPending) {
+              sync.manualPending = false;
+              toast('서버가 요청을 잠시 제한했습니다. 잠시 후 다시 시도해 주세요.');
+            }
+            break;
+          }
           addSystem('⚠ ' + text, 'warn');
           toast(text);
         }
@@ -1341,7 +1760,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     opts = opts || {};
     var time = (typeof opts.time === 'number' && isFinite(opts.time)) ? opts.time : Date.now();
     var wrap = document.createElement('div');
-    wrap.className = 'sys' + (variant === 'warn' ? ' sys--warn' : '');
+    wrap.className = 'sys' + (variant === 'warn' ? ' sys--warn' : variant === 'whisper' ? ' sys--whisper' : '');
     var span = document.createElement('span');
     span.textContent = text;
     var wasNear = isNearBottom();
@@ -1441,7 +1860,8 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 
     storeEntry({
       kind: 'chat', nick: nick, color: safeColor(msg.color) || null,
-      text: msg.text, time: time, own: isOwn ? 1 : 0
+      text: msg.text, time: time, own: isOwn ? 1 : 0,
+      sid: (typeof msg.id === 'number' && isFinite(msg.id)) ? msg.id : null
     });
 
     if (!el.chatScreen.hidden) {
@@ -1637,6 +2057,11 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     manualDisconnect();
     setStatus('offline', '대기 중');
     showJoinScreen('');
+  });
+
+  /* 이전 대화 수동 요청 */
+  el.syncBtn.addEventListener('click', function(){
+    requestSync(true);
   });
 
   /* 대화 기록 비우기 (한 번 더 누를 때 지움) */
