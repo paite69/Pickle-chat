@@ -989,24 +989,29 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     try { localStorage.setItem(PEER_PREFIX + room, JSON.stringify(arr.slice(0, 8))); } catch(e){}
   }
 
-  /* 요청 대상: Pickle 역할 > 이전에 동기화한 상대. 그 외(낯선 참여자·Notung)에게는 보내지 않는다. */
+  /* 요청 대상: (나를 제외하고) Pickle > 이전에 동기화한 상대 > Notung > 기타 참여자 순.
+     접속자 목록에서 내 닉네임과 isme 표시된 내 계정은 항상 제외한다. */
   function syncCandidates(){
     var peers = knownPeers(state.room);
-    var list = [];
+    var buckets = [[], [], [], []];
     state.online.forEach(function(nick){
-      if (nick === state.nick) return;
+      if (!nick || nick === state.nick) return;
+      var u = state.users[nick];
+      if (u && u.isme) return;
+      var role = roleOf(nick);
       var weight;
-      if (roleOf(nick) === 'pickle') weight = 0;
+      if (role === 'pickle') weight = 0;
       else if (peers.indexOf(nick) !== -1) weight = 1;
-      else return;
-      list.push({ nick: nick, weight: weight });
+      else if (role === 'notung') weight = 2;
+      else weight = 3;
+      buckets[weight].push(nick);
     });
-    list.sort(function(a, b){ return a.weight - b.weight; });
-    return list.map(function(x){ return x.nick; });
+    return buckets[0].concat(buckets[1], buckets[2], buckets[3]);
   }
 
   function sendWhisper(nick, text){
-    if (!nick || typeof text !== 'string') return false;
+    if (!nick || nick === state.nick) return false;
+    if (typeof text !== 'string') return false;
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.joined) return false;
     try { state.ws.send(JSON.stringify({ cmd: 'whisper', nick: nick, text: text })); }
     catch(e){ return false; }
@@ -1034,7 +1039,10 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     }
     var cand = syncCandidates();
     if (!cand.length) {
-      if (manual) { sync.manualPending = false; toast('대화를 요청할 상대(Pickle)가 이 방에 없습니다.'); }
+      if (manual) {
+        sync.manualPending = false;
+        toast('지금은 나 말고 이 방에 아무도 없어요. 상대가 들어오면 자동으로 불러옵니다.');
+      }
       return;
     }
     var since = lastChatTime();
