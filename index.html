@@ -49,8 +49,13 @@ html[data-theme="light"]{
 
 /* ---------- Base ---------- */
 *,*::before,*::after{box-sizing:border-box}
-html,body{height:100%}
+html{
+  height:100%; overflow:hidden; overscroll-behavior:none;
+  -webkit-text-size-adjust:100%; text-size-adjust:100%;
+}
 body{
+  /* iOS: 문서 전체가 키보드 때문에 밀리지 않도록 바디 자체를 고정한다 */
+  position:fixed; inset:0; height:100%; width:100%;
   margin:0; background:var(--bg); color:var(--text);
   font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   font-size:15px; line-height:1.55;
@@ -58,6 +63,7 @@ body{
   -webkit-tap-highlight-color:transparent;
   overflow:hidden;
   overscroll-behavior:none;
+  -webkit-overflow-scrolling:touch;
 }
 button,input,textarea{font:inherit; color:inherit}
 button{cursor:pointer; background:none; border:0; padding:0}
@@ -67,11 +73,14 @@ svg{display:block}
 ::selection{background:var(--ring)}
 
 .app{
-  position:fixed; inset:0;
+  /* visualViewport 높이/오프셋에 정확히 붙인다 (iOS 키보드 대응) */
+  position:fixed; left:0; right:0; top:var(--app-top,0px);
   height:100vh; height:100dvh; height:var(--app-h,100dvh);
   width:100%;
   overflow:hidden;
+  overscroll-behavior:none;
 }
+html.kb-open .composer-wrap{padding-bottom:8px}
 
 /* ---------- Join screen ---------- */
 .screen--join{
@@ -257,6 +266,14 @@ html[data-theme="light"] .theme-moon{display:none}
 }
 .day::before,.day::after{content:""; height:1px; flex:1; background:var(--border)}
 .day:first-child{margin-top:2px}
+.day--hist{color:var(--text-3); font-size:11px; letter-spacing:.02em}
+.day--hist span{
+  padding:2px 10px; border-radius:999px;
+  background:var(--surface); border:1px solid var(--border);
+  white-space:nowrap;
+}
+.messages.is-restoring .msg{animation:none !important}
+.messages.is-restoring .day{animation:none !important}
 
 .sys{
   display:flex; justify-content:center; margin:6px 0;
@@ -396,11 +413,21 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 .send-btn:disabled{opacity:.32; cursor:default}
 .composer-hint{
   margin:6px 4px 0; font-size:11px; color:var(--text-3);
-  display:flex; justify-content:space-between; gap:10px;
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
 }
+.hint-right{display:inline-flex; align-items:center; gap:12px; min-width:0; margin-left:auto}
+.hint-right #nick-hint{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.hist-clear{
+  flex:none; font-size:11px; font-weight:600; color:var(--text-3);
+  padding:2px 4px; border-radius:6px; white-space:nowrap;
+  text-decoration:underline; text-decoration-color:var(--border-strong); text-underline-offset:2px;
+  transition:color .15s, background .15s;
+}
+.hist-clear:hover{color:var(--text-2); background:var(--surface-2)}
+.hist-clear[data-armed="1"]{color:var(--bad); text-decoration-color:currentColor}
 @media (hover:none) and (pointer:coarse){
   .composer-hint .kbd-hint{display:none}
-  .composer-hint{justify-content:center}
+  .composer-hint{justify-content:flex-start}
 }
 
 /* ---------- Toast ---------- */
@@ -497,7 +524,10 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
         </form>
         <div class="composer-hint">
           <span class="kbd-hint">Enter 전송 · Shift+Enter 줄바꿈</span>
-          <span id="nick-hint"></span>
+          <span class="hint-right">
+            <span id="nick-hint"></span>
+            <button class="hist-clear" id="hist-clear" type="button" aria-label="이 방의 대화 기록 지우기" title="이 방의 대화 기록 지우기">기록 지우기</button>
+          </span>
         </div>
       </footer>
     </div>
@@ -558,6 +588,9 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
   var MAX_BACKOFF = 30000;
   var THEME_KEY = 'picklechat.theme';
   var NICK_KEY = 'picklechat.nick';
+  var HIST_PREFIX = 'picklechat:history:';
+  var HIST_LIMIT = 200;
+  var HIST_SAVE_DELAY = 400;
   var GROUP_WINDOW_MS = 2 * 60 * 1000;
 
   /* ================= DOM refs ================= */
@@ -579,6 +612,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     input: $('input'),
     sendBtn: $('send-btn'),
     nickHint: $('nick-hint'),
+    histClear: $('hist-clear'),
     joinForm: $('join-form'),
     nickInput: $('nick-input'),
     roomInput: $('room-input'),
@@ -607,6 +641,12 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     unread: 0,
     pinned: true
   };
+
+  /* 방별 이전 대화 기록 (localStorage) */
+  var histEntries = [];      // 이 방의 저장 대상 엔트리 (최대 HIST_LIMIT개)
+  var histTimer = null;
+  var histDirty = false;
+  var histSeq = 0;
 
   /* ================= Utilities ================= */
   function pad2(n){ return n < 10 ? '0' + n : '' + n; }
@@ -681,19 +721,162 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
   }
 
   /* ================= Viewport height (iOS keyboard) ================= */
-  function fitViewport(){
-    if (window.visualViewport) {
-      document.documentElement.style.setProperty('--app-h', Math.round(window.visualViewport.height) + 'px');
+  var vv = window.visualViewport || null;
+
+  function lockDocumentScroll(){
+    // 사파리가 문서를 밀어 올려도(visualViewport.offsetTop) 항상 맨 위에 둔다
+    if (window.pageYOffset !== 0 || window.pageXOffset !== 0) {
+      try { window.scrollTo(0, 0); } catch(e){}
     }
   }
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', function(){
-      fitViewport();
-      if (state.pinned) scrollToBottom(false);
-    });
+
+  function fitViewport(){
+    var root = document.documentElement;
+    var h, top;
+    if (vv) {
+      h = Math.round(vv.height);
+      top = Math.max(0, Math.round(vv.offsetTop || 0));
+    } else {
+      h = window.innerHeight;
+      top = 0;
+    }
+    if (!h || !isFinite(h)) return;
+    root.style.setProperty('--app-h', h + 'px');
+    root.style.setProperty('--app-top', top + 'px');
+    // 키보드가 올라온 상태인지 (바닥 여백을 줄여 입력창을 키보드 바로 위에 붙인다)
+    var kbOpen = !!vv && (window.innerHeight - h) > 120;
+    root.classList.toggle('kb-open', kbOpen);
   }
-  window.addEventListener('orientationchange', function(){ setTimeout(fitViewport, 150); });
+
+  function syncViewport(keepBottom){
+    fitViewport();
+    lockDocumentScroll();
+    if (keepBottom && state.pinned) scrollToBottom(false);
+  }
+
+  if (vv) {
+    vv.addEventListener('resize', function(){ syncViewport(true); }, { passive: true });
+    vv.addEventListener('scroll', function(){ syncViewport(true); }, { passive: true });
+  }
+  window.addEventListener('resize', function(){ syncViewport(false); }, { passive: true });
+  window.addEventListener('orientationchange', function(){
+    syncViewport(false);
+    setTimeout(function(){ syncViewport(true); }, 220);
+  });
+  window.addEventListener('scroll', lockDocumentScroll, { passive: true });
   fitViewport();
+
+  /* ================= Room history (localStorage) ================= */
+  function histKey(room){ return HIST_PREFIX + room; }
+
+  function isHistEntry(e){
+    return !!e && typeof e === 'object' &&
+      (e.kind === 'chat' || e.kind === 'sys') &&
+      typeof e.text === 'string' &&
+      typeof e.time === 'number' && isFinite(e.time) &&
+      (e.kind === 'sys' || typeof e.nick === 'string');
+  }
+
+  function loadHistory(room){
+    var raw = null;
+    try { raw = localStorage.getItem(histKey(room)); } catch(e){ return []; }
+    if (!raw) return [];
+    var arr;
+    try { arr = JSON.parse(raw); } catch(e){ return []; }
+    if (!Array.isArray(arr)) return [];
+    var clean = [];
+    for (var i = 0; i < arr.length; i++) { if (isHistEntry(arr[i])) clean.push(arr[i]); }
+    if (clean.length > HIST_LIMIT) clean = clean.slice(clean.length - HIST_LIMIT);
+    return clean;
+  }
+
+  function nextHistId(){
+    histSeq = (histSeq + 1) % 1679616;
+    return Date.now().toString(36) + '-' + histSeq.toString(36);
+  }
+
+  function storeEntry(entry){
+    if (!state.room) return;
+    entry.id = nextHistId();
+    histEntries.push(entry);
+    if (histEntries.length > HIST_LIMIT) histEntries = histEntries.slice(histEntries.length - HIST_LIMIT);
+    histDirty = true;
+    clearTimeout(histTimer);
+    histTimer = setTimeout(flushHistory, HIST_SAVE_DELAY);
+  }
+
+  function flushHistory(){
+    clearTimeout(histTimer);
+    histTimer = null;
+    if (!histDirty || !state.room) return;
+    histDirty = false;
+    var key = histKey(state.room);
+    try {
+      localStorage.setItem(key, JSON.stringify(histEntries));
+    } catch(err){
+      // 용량 초과 등: 최근 것만 남기고 한 번 더 시도
+      try {
+        histEntries = histEntries.slice(Math.max(0, histEntries.length - 60));
+        localStorage.setItem(key, JSON.stringify(histEntries));
+      } catch(err2){}
+    }
+  }
+
+  function clearRoomHistory(){
+    histEntries = [];
+    histDirty = false;
+    clearTimeout(histTimer);
+    histTimer = null;
+    try { localStorage.removeItem(histKey(state.room)); } catch(e){}
+  }
+
+  function addHistoryDivider(){
+    var div = document.createElement('div');
+    div.className = 'day day--hist';
+    var span = document.createElement('span');
+    span.textContent = '이전 대화 기록';
+    div.appendChild(span);
+    el.messages.appendChild(div);
+    state.lastMsg = null;
+  }
+
+  function restoreHistory(room){
+    histEntries = [];
+    histDirty = false;
+    clearTimeout(histTimer);
+    histTimer = null;
+    var saved = loadHistory(room);
+    histEntries = saved.slice();
+    if (!saved.length) return false;
+    state.lastMsg = null;
+    state.lastDayKey = null;
+    el.messages.classList.add('is-restoring');
+    el.messages.setAttribute('aria-live', 'off');
+    saved.forEach(function(e){
+      if (e.kind === 'sys') {
+        addSystem(e.text, e.variant === 'warn' ? 'warn' : '', { restore: true, time: e.time, noStore: true });
+      } else {
+        renderChat({ nick: e.nick, text: e.text, time: e.time, color: e.color }, { restore: true, own: e.own === 1 });
+      }
+    });
+    addHistoryDivider();
+    var lastChat = null;
+    for (var i = saved.length - 1; i >= 0; i--) {
+      if (saved[i].kind === 'chat') { lastChat = saved[i]; break; }
+    }
+    state.lastMsg = lastChat ? { nick: lastChat.nick, time: lastChat.time } : null;
+    setTimeout(function(){
+      el.messages.classList.remove('is-restoring');
+      el.messages.setAttribute('aria-live', 'polite');
+    }, 90);
+    scrollToBottom(false);
+    return true;
+  }
+
+  window.addEventListener('pagehide', flushHistory);
+  document.addEventListener('visibilitychange', function(){
+    if (document.visibilityState === 'hidden') flushHistory();
+  });
 
   /* ================= URL params ================= */
   (function initFromUrl(){
@@ -762,6 +945,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     if (room.length > 40) room = room.slice(0, 40);
     el.nickInput.setAttribute('aria-invalid', 'false');
     showJoinError('');
+    flushHistory(); // 방/닉네임이 바뀌기 전에 이전 방의 기록을 먼저 저장
     state.nick = nick;
     state.room = room;
     try { localStorage.setItem(NICK_KEY, nick); } catch(err){}
@@ -790,6 +974,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     el.nickHint.textContent = '내 닉네임: ' + state.nick;
     document.title = '#' + state.room + ' · Pickle Chat';
     showChatScreen();
+    restoreHistory(state.room);
     updateSendState();
     connect();
   }
@@ -1142,16 +1327,21 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     state.lastMsg = null;
   }
 
-  function addSystem(text, variant){
+  function addSystem(text, variant, opts){
+    opts = opts || {};
+    var time = (typeof opts.time === 'number' && isFinite(opts.time)) ? opts.time : Date.now();
     var wrap = document.createElement('div');
     wrap.className = 'sys' + (variant === 'warn' ? ' sys--warn' : '');
     var span = document.createElement('span');
-    var d = new Date();
     span.textContent = text;
     var wasNear = isNearBottom();
     wrap.appendChild(span);
     el.messages.appendChild(wrap);
     state.lastMsg = null;
+    if (opts.restore) return;
+    if (!opts.noStore) {
+      storeEntry({ kind: 'sys', text: text, variant: variant === 'warn' ? 'warn' : '', time: time });
+    }
     if (wasNear || state.pinned) scrollToBottom(false);
   }
 
@@ -1167,10 +1357,14 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     return badge;
   }
 
-  function renderChat(msg){
+  function renderChat(msg, opts){
+    opts = opts || {};
+    var restore = !!opts.restore;
     var time = typeof msg.time === 'number' && isFinite(msg.time) ? msg.time : Date.now();
     var nick = msg.nick;
-    var isOwn = (state.myUserId !== null && msg.userid === state.myUserId) || nick === state.nick;
+    var isOwn = (typeof opts.own === 'boolean')
+      ? opts.own
+      : ((state.myUserId !== null && msg.userid === state.myUserId) || nick === state.nick);
     var role = roleOf(nick);
     var u = state.users[nick] || {};
 
@@ -1185,6 +1379,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     var row = document.createElement('div');
     row.className = 'msg ' + (isOwn ? 'msg--own ' : 'msg--other ') + 'role-' + role + (grouped ? ' grouped' : '');
     row.dataset.nick = nick;
+    if (restore) row.classList.add('hist');
 
     if (!isOwn) {
       var av = document.createElement('div');
@@ -1230,6 +1425,13 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
 
     state.lastMsg = { nick: nick, time: time };
 
+    if (restore) return;
+
+    storeEntry({
+      kind: 'chat', nick: nick, color: safeColor(msg.color) || null,
+      text: msg.text, time: time, own: isOwn ? 1 : 0
+    });
+
     if (!el.chatScreen.hidden) {
       if (isOwn || wasNear || state.pinned) {
         scrollToBottom(false);
@@ -1270,6 +1472,16 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
       e.preventDefault();
       submitMessage();
     }
+  });
+
+  // iOS: 입력창 포커스 → 키보드 애니메이션이 끝난 뒤 레이아웃을 다시 맞춤
+  el.input.addEventListener('focus', function(){
+    lockDocumentScroll();
+    setTimeout(function(){ syncViewport(true); }, 120);
+    setTimeout(function(){ syncViewport(true); }, 360);
+  });
+  el.input.addEventListener('blur', function(){
+    setTimeout(function(){ syncViewport(false); }, 120);
   });
 
   el.composer.addEventListener('submit', function(e){
@@ -1326,12 +1538,43 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
   }
 
   el.leaveBtn.addEventListener('click', function(){
+    flushHistory();
     manualDisconnect();
     setStatus('offline', '대기 중');
     showJoinScreen('');
   });
 
+  /* 대화 기록 비우기 (한 번 더 누를 때 지움) */
+  var clearArmAt = 0;
+  function disarmClear(){
+    clearArmAt = 0;
+    el.histClear.removeAttribute('data-armed');
+    el.histClear.textContent = '기록 지우기';
+  }
+  el.histClear.addEventListener('click', function(){
+    if (clearArmAt && Date.now() - clearArmAt < 3000) {
+      disarmClear();
+      clearRoomHistory();
+      el.messages.textContent = '';
+      state.lastMsg = null;
+      state.lastDayKey = null;
+      state.unread = 0;
+      el.jumpBtn.hidden = true;
+      addSystem('이 방의 대화 기록을 지웠습니다.', '', { noStore: true });
+      toast('대화 기록을 지웠습니다.');
+    } else {
+      clearArmAt = Date.now();
+      el.histClear.setAttribute('data-armed', '1');
+      el.histClear.textContent = '한 번 더 누르면 지움';
+      toast('한 번 더 누르면 이 방의 대화 기록을 지웁니다.');
+      setTimeout(function(){
+        if (clearArmAt && Date.now() - clearArmAt >= 3000) disarmClear();
+      }, 3100);
+    }
+  });
+
   window.addEventListener('beforeunload', function(){
+    flushHistory();
     if (state.ws) {
       state.manualClose = true;
       try { state.ws.close(); } catch(e){}
