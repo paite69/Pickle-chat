@@ -485,7 +485,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
           </div>
           <div class="room-meta">
             <h1 class="room-title" id="room-title"><span class="hash">#</span><span id="room-name-text"></span></h1>
-            <p class="room-sub">hack.chat · 실시간 채팅</p>
+            <p class="room-sub">hack.chat · 실시간 채팅 · <span id="last-activity">아직 대화 없음</span></p>
           </div>
         </div>
         <div class="topbar-actions">
@@ -624,6 +624,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     chatScreen: $('chat-screen'),
     joinScreen: $('join-screen'),
     roomNameText: $('room-name-text'),
+    lastActivity: $('last-activity'),
     status: $('status'),
     statusText: $('status-text'),
     copyBtn: $('copy-btn'),
@@ -663,6 +664,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     online: [],           // ordered nicks
     users: {},            // nick -> user info
     lastMsg: null,        // {nick, time} for grouping
+    lastActivityAt: null, // 마지막 메시지 시각 (상단 '마지막 메시지 N분 전')
     lastDayKey: null,
     unread: 0,
     pinned: true,
@@ -1374,6 +1376,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     state.users = {};
     state.lastMsg = null;
     state.lastDayKey = null;
+    state.lastActivityAt = null;
     state.unread = 0;
     el.messages.textContent = '';
     el.chips.textContent = '';
@@ -1861,6 +1864,10 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     el.messages.appendChild(row);
 
     state.lastMsg = { nick: nick, time: time };
+    if (state.lastActivityAt === null || time > state.lastActivityAt) {
+      state.lastActivityAt = time;
+      updateLastActivity();
+    }
 
     if (restore) return;
 
@@ -1997,6 +2004,23 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
       };
     } catch(e){}
   }
+
+  /* ================= 마지막 메시지 시각 ================= */
+  function updateLastActivity(){
+    if (!el.lastActivity) return;
+    var t = state.lastActivityAt;
+    if (!t) { el.lastActivity.textContent = '아직 대화 없음'; el.lastActivity.removeAttribute('title'); return; }
+    var diff = Math.max(0, Date.now() - t);
+    var mins = Math.floor(diff / 60000);
+    var text;
+    if (diff < 45000) text = '방금 메시지';
+    else if (mins < 60) text = '마지막 메시지 ' + mins + '분 전';
+    else if (mins < 60 * 24) text = '마지막 메시지 ' + Math.floor(mins / 60) + '시간 전';
+    else text = '마지막 메시지 ' + Math.floor(mins / 1440) + '일 전';
+    el.lastActivity.textContent = text;
+    el.lastActivity.title = formatDay(t) + ' ' + formatTime(t);
+  }
+  setInterval(updateLastActivity, 20000);
 
   /* ================= Header actions ================= */
   (function initNotify(){
