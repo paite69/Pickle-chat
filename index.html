@@ -1207,7 +1207,11 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     nickEl.className = 'nick';
     nickEl.textContent = nick;
     head.appendChild(nickEl);
-    head.appendChild(createBadge(role));
+    var badgeEl = createBadge(role);
+    // Skip the badge when it would just repeat the nickname (e.g. "Notung Notung").
+    if (!badgeEl.textContent || badgeEl.textContent.toLowerCase() !== nick.toLowerCase()) {
+      head.appendChild(badgeEl);
+    }
     var timeEl = document.createElement('time');
     timeEl.className = 'time';
     timeEl.dateTime = new Date(time).toISOString();
