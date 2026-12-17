@@ -583,6 +583,9 @@ html[data-theme="light"] .tabbar button[aria-selected="true"]{box-shadow:0 1px 3
   transition:transform .26s cubic-bezier(.2,.8,.2,1), opacity .2s;
 }
 .sheet.is-open{transform:none; opacity:1; pointer-events:auto}
+@media (min-width:920px){
+  .sheet{left:50%; right:auto; width:900px; margin-left:-450px; border-left:1px solid var(--border); border-right:1px solid var(--border)}
+}
 .sheet .topbar{padding-top:calc(10px + env(safe-area-inset-top))}
 .sheet-scroll{
   flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
@@ -680,6 +683,13 @@ html[data-theme="light"] .tabbar button[aria-selected="true"]{box-shadow:0 1px 3
   .msg-col{max-width:84%}
   .composer-wrap{padding-left:10px; padding-right:10px}
   .join-card{padding:28px 22px 22px; border-radius:22px}
+  .board-tabs{padding:9px 10px 0}
+  .board-scroll{padding:10px 10px calc(26px + env(safe-area-inset-bottom))}
+  .issue-card{padding:12px 12px; border-radius:15px}
+  .sheet-scroll{padding:12px 10px calc(28px + env(safe-area-inset-bottom))}
+  .tabbar button{font-size:12.5px; gap:5px}
+  .md{font-size:14px}
+  .issue-hero h2{font-size:18.5px}
 }
 @media (max-width:370px){
   .room-sub{display:none}
