@@ -2013,7 +2013,7 @@ html[data-theme="light"] .sys--warn span{color:#b91c1c}
     var diff = Math.max(0, Date.now() - t);
     var mins = Math.floor(diff / 60000);
     var text;
-    if (diff < 45000) text = '방금 메시지';
+    if (diff < 60000) text = '방금 메시지';
     else if (mins < 60) text = '마지막 메시지 ' + mins + '분 전';
     else if (mins < 60 * 24) text = '마지막 메시지 ' + Math.floor(mins / 60) + '시간 전';
     else text = '마지막 메시지 ' + Math.floor(mins / 1440) + '일 전';
